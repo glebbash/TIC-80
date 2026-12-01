@@ -2,29 +2,42 @@
 <body style="margin:0;background:#1a1c2c;color:#ccc;font:14px sans-serif">
 <div style="padding:8px">
   <button id=stress>swap: stress (Zig)</button>
-  <button id=mark>assets + swap: wasmmark</button>
+  <button id=mark>load: wasmmark + assets</button>
   <button id=keep>swap keepMemory: stress</button>
   <button id=restart>restart</button>
   <button id=trap>swap: trapping cart</button>
+  <button id=pal>assets: next palette</button>
+  <label><input type=checkbox id=watch> watch examples/stress-zig.wasm</label>
   &nbsp;<span id=status>starting…</span>
 </div>
 <canvas id=canvas width=240 height=136 tabindex=0 style="width:960px;height:544px;display:block;image-rendering:pixelated" oncontextmenu="event.preventDefault()"></canvas>
 <script src="ticdev.js"></script>
 <script>
-const $ = id => document.getElementById(id), fetchBytes = async u => new Uint8Array(await (await fetch(u)).arrayBuffer());
+const $ = id => document.getElementById(id);
 // a cart whose TIC() is `unreachable`: it traps on the first frame
 const TRAP = Uint8Array.from([0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 7,7,1,3,84,73,67,0,0, 10,5,1,3,0,0,11]);
-let tic;
+const PALETTES = [
+  ['#1a1c2c','#5d275d','#b13e53','#ef7d57','#ffcd75','#a7f070','#38b764','#257179','#29366f','#3b5dc9','#41a6f6','#73eff7','#f4f4f4','#94b0c2','#566c86','#333c57'],
+  ['#000000','#1d2b53','#7e2553','#008751','#ab5236','#5f574f','#c2c3c7','#fff1e8','#ff004d','#ffa300','#ffec27','#00e436','#29adff','#83769c','#ff77a8','#ffccaa'],
+];
+let n = 0, tic, stopWatch;
+const say = t => $('status').textContent = t;
+const act = (what, f) => async () => { try { await f(); say(what + ' ok'); } catch (e) { say(what + ': ' + e.message); } };
 (async () => {
-  tic = await TicDev.start({canvas: $('canvas'), player: 'tic80dev.js',
-                            onError: m => { $('status').textContent = 'cart error: ' + m; }});
-  window.tic = tic;
-  const run = async (what, f) => { try { await f(); $('status').textContent = what + ' ok'; } catch (e) { $('status').textContent = what + ': ' + e.message; } };
-  $('stress').onclick = () => run('swap stress', async () => tic.swapWasm(await fetchBytes('examples/stress-zig.wasm')));
-  $('mark').onclick = () => run('wasmmark', async () => { tic.setAssets(await fetchBytes('examples/wasmmark-assets.tic')); await tic.swapWasm(await fetchBytes('examples/wasmmark.wasm')); });
-  $('keep').onclick = () => run('swap keepMemory', async () => tic.swapWasm(await fetchBytes('examples/stress-zig.wasm'), {keepMemory: true}));
-  $('restart').onclick = () => run('restart', () => tic.restart());
-  $('trap').onclick = () => run('swap trap', () => tic.swapWasm(TRAP));
-  $('status').textContent = 'player ready, no cart yet: swap one in';
+  tic = window.tic = await TicDev.start({canvas: $('canvas'), onError: m => say('cart error: ' + m)});
+  $('stress').onclick = act('swap stress', () => tic.swapWasm('examples/stress-zig.wasm'));
+  $('mark').onclick = act('wasmmark', async () => tic.load({
+    assets: {tiles: await (await fetch('examples/wasmmark.tiles.bin')).arrayBuffer(),
+             palette: await (await fetch('examples/wasmmark.palette.bin')).arrayBuffer()},
+    wasm: 'examples/wasmmark.wasm'}));
+  $('keep').onclick = act('swap keepMemory', () => tic.swapWasm('examples/stress-zig.wasm', {keepMemory: true}));
+  $('restart').onclick = act('restart', () => tic.restart());
+  $('trap').onclick = act('swap trap', () => tic.swapWasm(TRAP));
+  $('pal').onclick = act('palette', () => tic.setAssets({palette: PALETTES[n++ % PALETTES.length]}));
+  $('watch').onchange = e => {
+    if (stopWatch) stopWatch();
+    stopWatch = e.target.checked ? tic.watchWasm('examples/stress-zig.wasm', {onSwap: () => say('watch: swapped')}) : null;
+  };
+  say('player ready, no cart yet: swap one in');
 })();
 </script>
