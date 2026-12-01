@@ -1,0 +1,30 @@
+<!doctype html><meta charset=utf-8><title>TIC-80 dev player</title>
+<body style="margin:0;background:#1a1c2c;color:#ccc;font:14px sans-serif">
+<div style="padding:8px">
+  <button id=stress>swap: stress (Zig)</button>
+  <button id=mark>assets + swap: wasmmark</button>
+  <button id=keep>swap keepMemory: stress</button>
+  <button id=restart>restart</button>
+  <button id=trap>swap: trapping cart</button>
+  &nbsp;<span id=status>starting…</span>
+</div>
+<canvas id=canvas width=240 height=136 tabindex=0 style="width:960px;height:544px;display:block;image-rendering:pixelated" oncontextmenu="event.preventDefault()"></canvas>
+<script src="ticdev.js"></script>
+<script>
+const $ = id => document.getElementById(id), fetchBytes = async u => new Uint8Array(await (await fetch(u)).arrayBuffer());
+// a cart whose TIC() is `unreachable`: it traps on the first frame
+const TRAP = Uint8Array.from([0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 7,7,1,3,84,73,67,0,0, 10,5,1,3,0,0,11]);
+let tic;
+(async () => {
+  tic = await TicDev.start({canvas: $('canvas'), player: 'tic80dev.js',
+                            onError: m => { $('status').textContent = 'cart error: ' + m; }});
+  window.tic = tic;
+  const run = async (what, f) => { try { await f(); $('status').textContent = what + ' ok'; } catch (e) { $('status').textContent = what + ': ' + e.message; } };
+  $('stress').onclick = () => run('swap stress', async () => tic.swapWasm(await fetchBytes('examples/stress-zig.wasm')));
+  $('mark').onclick = () => run('wasmmark', async () => { tic.setAssets(await fetchBytes('examples/wasmmark-assets.tic')); await tic.swapWasm(await fetchBytes('examples/wasmmark.wasm')); });
+  $('keep').onclick = () => run('swap keepMemory', async () => tic.swapWasm(await fetchBytes('examples/stress-zig.wasm'), {keepMemory: true}));
+  $('restart').onclick = () => run('restart', () => tic.restart());
+  $('trap').onclick = () => run('swap trap', () => tic.swapWasm(TRAP));
+  $('status').textContent = 'player ready, no cart yet: swap one in';
+})();
+</script>

@@ -54,6 +54,7 @@
 #include "core/core.h"
 
 #include "tools.h"
+#include "cart.h"
 
 #include <ctype.h>
 #include <emscripten.h>
@@ -86,6 +87,7 @@ static struct
     tic_core* core;
     int state;
     bool bootWanted;
+    bool dev; // Module.ticDev: the page drives the cart (see tic_wasm_js_load)
 } wasmShared;
 
 // ---------------------------------------------------------------- JS side --
@@ -95,7 +97,7 @@ static struct
 //  - the function table is exported (map() callbacks are table indexes).
 // The cart's wasm3 build could reach both without their being exported.
 // Returns the patched bytes.
-EM_JS(void, tic_wasm_js_load, (const void* ptr, int size), {
+EM_JS(void, tic_wasm_js_load, (const void* ptr, int size, int ramSize, int regionSize), {
     function leb(n)
     {
         const o = [];
@@ -125,7 +127,7 @@ EM_JS(void, tic_wasm_js_load, (const void* ptr, int size), {
         return [...leb(u.length), ...u];
     }
 
-    function patch(a)
+    function patch(a, keepMemory)
     {
         const secs = [];
         const p = {i : 8};
@@ -234,6 +236,12 @@ EM_JS(void, tic_wasm_js_load, (const void* ptr, int size), {
             }
         }
 
+        // keepMemory (hot swap): the new code runs over the old cart's memory
+        // as it is, so its data segments must not overwrite it
+        if(keepMemory)
+            for(let k = secs.length - 1; k >= 0; k--)
+                if(secs[k].id == 11 || secs[k].id == 12) secs.splice(k, 1);
+
         const out = [...a.subarray(0, 8)];
         for(const s of secs)
         {
@@ -243,47 +251,110 @@ EM_JS(void, tic_wasm_js_load, (const void* ptr, int size), {
         return Uint8Array.from(out);
     }
 
-    const S = {state : 1, err : "", fn : [], tbl : null, inst : null};
+    // Module.ticDev (set by the page before the player starts) is the dev mode:
+    // the cart wasm comes from the page, can be swapped while running, and an
+    // error in it is reported to the page instead of stopping the player.
+    const dev = Module.ticDev || null;
+    const S = {state : 1, err : "", fn : [], tbl : null, bytes : null, halted : false};
     Module.ticWasm = S;
 
-    const fail = e => {
-        if(Module.ticWasm !== S) return;
+    const report = e => {
         S.err = String(e && e.message || e);
-        S.state = -1;
+        if(dev && dev.onError) dev.onError(S.err);
     };
 
-    try
+    // compile and link, asynchronously: the part a browser will not do
+    // synchronously for a module of any size
+    const build = async (bytes, keepMemory) => {
+        const mod = await WebAssembly.compile(patch(bytes, keepMemory));
+        const io = {};
+        for(const i of WebAssembly.Module.imports(mod))
+        {
+            const m = io[i.module] || (io[i.module] = {});
+            if(i.kind == "memory") m[i.name] = wasmMemory;
+            else if(i.kind == "function")
+            {
+                const f = i.module == "env" ? Module["_wasmtic_" + i.name] : undefined;
+                m[i.name] = f || (() => { throw new Error("unknown import " + i.module + "." + i.name); });
+            }
+        }
+        return {mod, io};
+    };
+
+    // the swap itself is synchronous, so it lands between two frames: the old
+    // cart's memory is cleared (unless it is kept), the new instance runs its
+    // start function and, if asked, BOOT, and the next TIC is the new cart's
+    const activate = (b, bytes, o) => {
+        if(!o.keepMemory)
+            new Uint8Array(wasmMemory.buffer).fill(0, ramSize, regionSize);
+        S.halted = !o.keepMemory; // until the new instance is complete
+        const ex = new WebAssembly.Instance(b.mod, b.io).exports;
+        const fn = ["TIC", "BOOT", "SCN", "BDR", "MENU"].map(n => typeof ex[n] == "function" ? ex[n] : null);
+        if(!fn[0]) throw new Error("WASM must export a TIC function.");
+        S.fn = fn;
+        S.tbl = ex.__indirect_function_table || null;
+        S.bytes = bytes;
+        S.err = "";
+        S.halted = false;
+        S.state = 2;
+        if(o.boot && fn[1])
+        {
+            try { fn[1](); } catch(e) { S.halted = true; report(e); }
+        }
+    };
+
+    if(dev)
     {
-        WebAssembly.compile(patch(HEAPU8.slice(ptr, ptr + size)))
-            .then(mod => {
-                const io = {};
-                for(const i of WebAssembly.Module.imports(mod))
-                {
-                    const m = io[i.module] || (io[i.module] = {});
-                    if(i.kind == "memory") m[i.name] = wasmMemory;
-                    else if(i.kind == "function")
-                    {
-                        const f = i.module == "env" ? Module["_wasmtic_" + i.name] : undefined;
-                        m[i.name] = f || (() => { throw new Error("unknown import " + i.module + "." + i.name); });
-                    }
-                }
-                return WebAssembly.instantiate(mod, io);
-            })
-            .then(inst => {
+        dev.swapWasm = async (bytes, o) => {
+            o = o || {};
+            const opts = {keepMemory : !!o.keepMemory, boot : o.boot !== undefined ? !!o.boot : !o.keepMemory};
+            try
+            {
+                const b = await build(new Uint8Array(bytes), opts.keepMemory);
                 if(Module.ticWasm !== S) return;
-                const ex = inst.exports;
-                S.inst = inst;
-                S.tbl = ex.__indirect_function_table || null;
-                S.fn = ["TIC", "BOOT", "SCN", "BDR", "MENU"].map(n => typeof ex[n] == "function" ? ex[n] : null);
-                if(!S.fn[0]) throw new Error("WASM must export a TIC function.");
-                S.state = 2;
-            })
-            .catch(fail);
+                activate(b, new Uint8Array(bytes), opts);
+            }
+            catch(e)
+            {
+                report(e);
+                throw e;
+            }
+        };
+
+        // a fresh start of the same cart: assets back from the cart's banks,
+        // the cart's memory cleared, BOOT again
+        dev.restart = async () => {
+            if(!S.bytes) return;
+            Module._ticdev_resync();
+            await dev.swapWasm(S.bytes, {});
+        };
+
+        // a .tic image (see ticdev.js packCart): its banks replace the live
+        // cart's, and are synced into the console RAM right away
+        dev.setAssets = bytes => {
+            const a = new Uint8Array(bytes);
+            const p = Module._malloc(a.length);
+            HEAPU8.set(a, p);
+            const r = Module._ticdev_set_assets(p, a.length);
+            Module._free(p);
+            if(!r) throw new Error("the assets are not a cart");
+        };
+
+        dev.isRunning = () => S.state == 2 && !S.halted;
+        if(dev.onReady) dev.onReady();
     }
-    catch(e)
+
+    if(size > 0)
     {
-        fail(e);
+        build(HEAPU8.slice(ptr, ptr + size), false)
+            .then(b => { if(Module.ticWasm === S) activate(b, null, {keepMemory : false, boot : false}); })
+            .catch(e => { if(Module.ticWasm !== S) return; report(e); S.state = -1; });
     }
+});
+
+// whether the page is in dev mode (set Module.ticDev before the player starts)
+EM_JS(int, tic_wasm_js_dev, (), {
+    return Module.ticDev ? 1 : 0;
 });
 
 // 0: nothing loaded, 1: compiling, 2: ready, -1: failed
@@ -304,10 +375,12 @@ EM_JS(void, tic_wasm_js_error, (char* buf, int size), {
     stringToUTF8(S ? S.err : "", buf, size);
 });
 
-// calls an export of the cart, 1 if it threw (trap, or an error from the API)
+// Calls an export of the cart. Returns 1 if it threw (trap, or an error from
+// the API) and the player should report it; in dev mode the page is told
+// instead, the cart is halted until the next swap, and this returns 0.
 EM_JS(int, tic_wasm_js_call, (int slot, int arg), {
     const S = Module.ticWasm;
-    const f = S && S.fn[slot];
+    const f = S && !S.halted && S.fn[slot];
     if(!f) return 0;
     try
     {
@@ -317,7 +390,11 @@ EM_JS(int, tic_wasm_js_call, (int slot, int arg), {
     catch(e)
     {
         S.err = String(e && e.message || e);
-        return 1;
+        const dev = Module.ticDev;
+        if(!dev) return 1;
+        S.halted = true;
+        if(dev.onError) dev.onError(S.err);
+        return 0;
     }
 });
 
@@ -331,7 +408,11 @@ EM_JS(int, tic_wasm_js_table_call, (int index, int data, int x, int y, int resul
     catch(e)
     {
         S.err = String(e && e.message || e);
-        return 1;
+        const dev = Module.ticDev;
+        if(!dev) return 1;
+        S.halted = true;
+        if(dev.onError) dev.onError(S.err);
+        return 0;
     }
 });
 
@@ -802,6 +883,41 @@ API(void, mouse, uint32_t ptr)
     data->scrolly = (int8_t)mouse->scrolly;
 }
 
+// ---------------------------------------------------------------- dev -----
+//
+// What the page's Module.ticDev calls (see tic_wasm_js_load).
+
+// the banks of a .tic image replace the live cart's and are synced into the
+// console RAM; the cart's code and binary stay as they are
+EMSCRIPTEN_KEEPALIVE int ticdev_set_assets(const u8* data, int size)
+{
+    CORE; TIC;
+
+    if(!core || !core->currentVM)
+        return 0;
+
+    tic_cartridge* loaded = calloc(1, sizeof(tic_cartridge));
+    if(!loaded)
+        return 0;
+
+    tic_cart_load(loaded, data, size);
+    memcpy(tic->cart.banks, loaded->banks, sizeof loaded->banks);
+    free(loaded);
+
+    core->api.sync(tic, 0, 0, false);
+
+    return 1;
+}
+
+// the console RAM from the cart's banks again, as at a fresh start
+EMSCRIPTEN_KEEPALIVE void ticdev_resync(void)
+{
+    CORE; TIC;
+
+    if(core && core->currentVM)
+        core->api.sync(tic, 0, 0, false);
+}
+
 // ------------------------------------------------------------- script ------
 
 // A pointer the compiler cannot prove is NULL: the console RAM lives at
@@ -835,7 +951,10 @@ static bool initWasm(tic_mem* tic, const char* code)
 
     tic_core* core = (tic_core*)tic;
 
-    if(tic->cart.binary.size == 0)
+    wasmShared.dev = tic_wasm_js_dev() != 0;
+
+    // in dev mode the wasm comes from the page, later
+    if(tic->cart.binary.size == 0 && !wasmShared.dev)
     {
         core->data->error(core->data->data, "Error: WASM cart has no binary.");
         return false;
@@ -853,7 +972,7 @@ static bool initWasm(tic_mem* tic, const char* code)
     core->memory.ram = cartRam;
     core->currentVM = &wasmShared;
 
-    tic_wasm_js_load(tic->cart.binary.data, tic->cart.binary.size);
+    tic_wasm_js_load(tic->cart.binary.data, tic->cart.binary.size, TIC_RAM_SIZE, WASM_SHARED_REGION);
 
     return true;
 }
@@ -892,9 +1011,13 @@ static bool wasmReady(tic_core* core)
             wasmShared.state = StateReady;
 
 #if defined(BUILD_RENDER_CACHE)
-            int has = tic_wasm_js_has();
-            core->state.has_scn = (has & (1 << SlotSCN)) != 0;
-            core->state.has_bdr = (has & (1 << SlotBDR)) != 0;
+            // a cart swapped in later may add or drop SCN/BDR: dev keeps the safe side
+            if(!wasmShared.dev)
+            {
+                int has = tic_wasm_js_has();
+                core->state.has_scn = (has & (1 << SlotSCN)) != 0;
+                core->state.has_bdr = (has & (1 << SlotBDR)) != 0;
+            }
 #endif
 
             if(wasmShared.bootWanted)
@@ -927,6 +1050,10 @@ static void callWasmBoot(tic_mem* tic)
 #endif
 
     if(!core->currentVM)
+        return;
+
+    // dev: the page runs BOOT itself, with each swap
+    if(wasmShared.dev)
         return;
 
     // the cart is still compiling: BOOT runs as soon as it is up

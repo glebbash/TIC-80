@@ -1611,6 +1611,17 @@ int main(int argc, char* argv[])
             var path = PATH_FS.resolve(file);
             var parent = PATH.dirname(path);
 
+            // A page that has the cartridge in hand (a dev page building it in
+            // the browser) passes its bytes: nothing to fetch.
+            if (Module.cartBytes)
+            {
+                FS.mkdirTree(parent);
+                try { FS.unlink(path); } catch (e) {}
+                FS.writeFile(path, Module.cartBytes);
+                Module._sokol_start();
+                return;
+            }
+
             FS.createPreloadedFile(parent, PATH.basename(path), url, true, true,
                 function() { Module._sokol_start(); },
                 function() {},
